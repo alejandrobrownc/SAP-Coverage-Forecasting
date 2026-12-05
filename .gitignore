@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite
+*.sqlite3
+sap_exports_t0_vorher/
+sap_exports_t1_aktuell/
+.venv/
+venv/
+env/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+.env
+.streamlit/secrets.toml
