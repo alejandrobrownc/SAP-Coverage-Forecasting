@@ -113,10 +113,10 @@ class SupplyChainEngine:
     ):
         active_policy = policy or self.policy
         plant = PlantInfrastructure(shift_length_h=shift_length_h, policy=active_policy)
-        mf50_dfs, md04_dfs, cm01_dfs, cm02_dfs, mb52_dfs = [], [], [], [], []
+        mf50_dfs, md04_dfs, cm01_dfs, cm02_dfs, mb52_dfs, marc_dfs = [], [], [], [], [], []
         routing_log: Dict[str, List[str]] = {
             "CS12": [], "MF50": [], "MD04": [], "COOIS": [],
-            "CM01": [], "CM02": [], "MB52": [], "IGNORED": []
+            "CM01": [], "CM02": [], "MB52": [], "MARC": [], "IGNORED": []
         }
 
         for fname, raw_bytes in file_blobs:
@@ -151,6 +151,11 @@ class SupplyChainEngine:
                 if not df_b.empty:
                     mb52_dfs.append(df_b)
                 routing_log["MB52"].append(fname)
+            elif tx_type == "MARC":
+                df_mc = self.parser.parse_marc_into(raw_bytes, plant)
+                if not df_mc.empty:
+                    marc_dfs.append(df_mc)
+                routing_log["MARC"].append(fname)
             else:
                 routing_log["IGNORED"].append(fname)
 
@@ -159,6 +164,7 @@ class SupplyChainEngine:
         df_cm01 = pd.concat(cm01_dfs, ignore_index=True) if cm01_dfs else pd.DataFrame()
         df_cm02 = pd.concat(cm02_dfs, ignore_index=True) if cm02_dfs else pd.DataFrame()
         df_mb52 = pd.concat(mb52_dfs, ignore_index=True) if mb52_dfs else pd.DataFrame()
+        df_marc = pd.concat(marc_dfs, ignore_index=True) if marc_dfs else pd.DataFrame()
 
         dq_issues = run_data_quality_checks(df_mb52, df_mf50, df_cm01, df_cm02)
         df_dq = pd.DataFrame([asdict(i) for i in dq_issues]) if dq_issues else pd.DataFrame(
@@ -254,6 +260,7 @@ class SupplyChainEngine:
         final_rows = []
         spare_rows = []
         daily_demand_rows = []
+        md04_receipt_rows = []
 
         for mat_obj in plant.materials.values():
             d_plan = mat_obj.plan_daily_demand(plant.materials)
@@ -283,6 +290,13 @@ class SupplyChainEngine:
                     "MATNR": mat_obj.matnr,
                     "ISO_DATE": d_iso,
                     "DEMAND_QTY": round(float(q_val), 3),
+                })
+            for iso_d, av_q, el_t in mat_obj.inbound_avis:
+                md04_receipt_rows.append({
+                    "MATNR": mat_obj.matnr,
+                    "REQ_DATE": iso_d,
+                    "QTY": round(float(av_q), 3),
+                    "ELEM_TYPE": el_t,
                 })
 
             cov_plan, calc_dt = self.simulate_daily_series_coverage(
@@ -350,6 +364,16 @@ class SupplyChainEngine:
                 "WC_TAGESBEDARF": d_wc,
                 "REICHWEITE_WORST_CASE": cov_wc,
                 "ENGPASS_WORST_CASE": ep_wc,
+                "BESKZ": mat_obj.procurement_type,
+                "DISLS": mat_obj.lot_size_type,
+                "PLIFZ": mat_obj.planned_delivery_days,
+                "WEBAZ": mat_obj.gr_processing_days,
+                "DZEIT": mat_obj.inhouse_prod_days,
+                "BSTRF": mat_obj.rounding_value,
+                "EISBE": mat_obj.static_safety_stock,
+                "RLT_DAYS": mat_obj.total_replenishment_lead_time,
+                "AVI_COUNT": len(mat_obj.inbound_avis),
+                "AVI_QTY_TOTAL": round(sum(q for _, q, _ in mat_obj.inbound_avis), 2),
             })
 
             if profile_code != "SERIES" or tot_lifecycle_dem > 0:
@@ -376,7 +400,8 @@ class SupplyChainEngine:
         df_chain = pd.DataFrame(final_rows).sort_values(["REICHWEITE_WORST_CASE", "REICHWEITE_PLAN", "LINIE"]) if final_rows else pd.DataFrame()
         df_spares = pd.DataFrame(spare_rows).sort_values(["DECKUNGSGRAD_PCT", "FEHLMENGE_GESAMT"], ascending=[True, False]) if spare_rows else pd.DataFrame()
         df_daily_dem = pd.DataFrame(daily_demand_rows) if daily_demand_rows else pd.DataFrame(columns=["MATNR", "ISO_DATE", "DEMAND_QTY"])
-        return df_chain, df_spares, df_mf50, df_md04, df_cm01, df_cm02, df_mb52, df_wc_map, df_cap_matrix, df_dq, df_daily_dem, routing_log
+        df_md04_rec = pd.DataFrame(md04_receipt_rows) if md04_receipt_rows else pd.DataFrame(columns=["MATNR", "REQ_DATE", "QTY", "ELEM_TYPE"])
+        return df_chain, df_spares, df_mf50, df_md04, df_cm01, df_cm02, df_mb52, df_wc_map, df_cap_matrix, df_dq, df_daily_dem, df_marc, df_md04_rec, routing_log
 
     def save_snapshot_only(
         self,
@@ -386,7 +411,7 @@ class SupplyChainEngine:
         shift_length_h: float = 8.0,
         policy: Optional[PlantPolicy] = None
     ) -> Dict[str, List[str]]:
-        df_chain, _, _, _, _, _, _, _, _, _, _, routing_log = self._build_dataframes_from_blobs(file_blobs, shift_length_h, policy)
+        df_chain, _, _, _, _, _, _, _, _, _, _, _, _, routing_log = self._build_dataframes_from_blobs(file_blobs, shift_length_h, policy)
         if df_chain.empty:
             return routing_log
 
@@ -438,6 +463,7 @@ class SupplyChainEngine:
             self.config.tbl_mf50, self.config.tbl_md04, self.config.tbl_cm01,
             self.config.tbl_cm02, self.config.tbl_mb52, self.config.tbl_wc_map,
             self.config.tbl_cap_matrix, self.config.tbl_dq_issues, self.config.tbl_daily_demand,
+            self.config.tbl_marc, self.config.tbl_md04_receipts,
         )
         try:
             with self._connect_db() as conn:
@@ -455,7 +481,7 @@ class SupplyChainEngine:
         shift_length_h: float = 8.0,
         policy: Optional[PlantPolicy] = None
     ) -> Dict[str, List[str]]:
-        df_chain, df_spares, df_mf50, df_md04, df_cm01, df_cm02, df_mb52, df_wc_map, df_cap_matrix, df_dq, df_daily_dem, routing_log = (
+        df_chain, df_spares, df_mf50, df_md04, df_cm01, df_cm02, df_mb52, df_wc_map, df_cap_matrix, df_dq, df_daily_dem, df_marc, df_md04_rec, routing_log = (
             self._build_dataframes_from_blobs(file_blobs, shift_length_h, policy)
         )
         table_pairs = [
@@ -470,6 +496,8 @@ class SupplyChainEngine:
             (self.config.tbl_cap_matrix, df_cap_matrix),
             (self.config.tbl_dq_issues, df_dq),
             (self.config.tbl_daily_demand, df_daily_dem),
+            (self.config.tbl_marc, df_marc),
+            (self.config.tbl_md04_receipts, df_md04_rec),
         ]
         try:
             with self._connect_db() as conn:

@@ -47,6 +47,8 @@ class RepositoryConfig:
     tbl_cap_matrix: str = "Z_REAL_FERT_STAGE_CAP"
     tbl_dq_issues: str = "Z_DATA_QUALITY_ISSUES"
     tbl_daily_demand: str = "Z_REAL_DAILY_DEMAND"
+    tbl_marc: str = "Z_REAL_MARC"
+    tbl_md04_receipts: str = "Z_REAL_MD04_RECEIPTS"
 
 
 @dataclass(frozen=True)
@@ -69,6 +71,9 @@ class PlantPolicy:
     service_level_pct: float = 95.0
     default_lead_time_days: float = 5.0
     default_lead_time_std_days: float = 1.0
+    include_lead_time_and_avis: bool = False
+    include_avis_in_coverage: bool = True
+    residual_relax_threshold_ratio: float = 0.15
     aftermarket_keywords: Tuple[str, ...] = ("ERSATZ", "SPARE", "AFTERMARKET", "EOP", "SERIENAUSLAUF")
     aftermarket_mtarts: Tuple[str, ...] = ("ERSA", "UNBW")
 
@@ -244,6 +249,43 @@ class Material:
     children: List[BOMEdge] = field(default_factory=list)
     bom_levels: Set[int] = field(default_factory=set)
     root_usage_factors: Dict[str, float] = field(default_factory=dict)
+    # Optional SAP MARC / MM60 / ME1M disposition & procurement parameters
+    procurement_type: str = ""      # BESKZ: E (in-house), F (external), X (both)
+    mrp_type: str = ""             # DISMM
+    planned_delivery_days: Optional[float] = None   # PLIFZ (days)
+    gr_processing_days: Optional[float] = None      # WEBAZ (days)
+    inhouse_prod_days: Optional[float] = None       # DZEIT (days)
+    transport_days: Optional[float] = None          # Optional transport time (days)
+    lot_size_type: str = "EX"       # DISLS: EX, FX, HB, MB
+    min_lot_size: Optional[float] = None            # BSTMI
+    fixed_lot_size: Optional[float] = None          # BSTFE
+    max_stock_qty: Optional[float] = None           # MABST
+    rounding_value: Optional[float] = None          # BSTRF (e.g. coil size)
+    static_safety_stock: Optional[float] = None     # EISBE
+    safety_time_days: Optional[float] = None        # SHZET
+    inbound_avis: List[Tuple[str, float, str]] = field(default_factory=list)  # (iso_date, qty, elem_type)
+
+    @property
+    def total_replenishment_lead_time(self) -> Optional[float]:
+        """Computes total replenishment time from maintained SAP MARC/procurement fields."""
+        proc = (self.procurement_type or "").upper()
+        gr = float(self.gr_processing_days or 0.0)
+        tr = float(self.transport_days or 0.0)
+        if proc == "E":
+            if self.inhouse_prod_days is None and self.gr_processing_days is None:
+                return None
+            return round(float(self.inhouse_prod_days or 0.0) + gr + tr, 2)
+        if proc == "F":
+            if self.planned_delivery_days is None and self.gr_processing_days is None and self.transport_days is None:
+                return None
+            return round(float(self.planned_delivery_days or 0.0) + gr + tr, 2)
+        parts = [x for x in (self.planned_delivery_days, self.inhouse_prod_days, self.gr_processing_days, self.transport_days) if x is not None]
+        if not parts:
+            return None
+        if proc == "X":
+            base_lt = max(float(self.planned_delivery_days or 0.0), float(self.inhouse_prod_days or 0.0))
+            return round(base_lt + gr + tr, 2)
+        return round(sum(float(x) for x in parts), 2)
 
     @property
     def min_bom_level(self) -> int:

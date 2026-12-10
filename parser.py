@@ -66,6 +66,8 @@ class SAPExportParser:
             return "CM01"
         if "FREI VERWENDBAR" in head_up or ("LORT" in head_up and "MATERIAL" in head_up):
             return "MB52"
+        if any(tok in head_up for tok in ("PLIFZ", "WEBAZ", "DZEIT", "BSTRF", "EISBE", "DISMM", "BESKZ", "DISLS")):
+            return "MARC"
         return "UNKNOWN"
 
     @staticmethod
@@ -234,6 +236,7 @@ class SAPExportParser:
                     if re.match(r"^-?[\d\.]+(?:,\d+)?-?$", t) and not re.match(r"^\d{2}\.\d{2}\.\d{4}$", t)
                 ]
                 qty_val = nums[0] if nums else 0.0
+                m_obj_curr = plant.get_or_create_material(matnr, maktx, mtart)
                 if iso_d and el_type != "Best." and qty_val < 0:
                     abs_q = abs(qty_val)
                     dem_by_day[iso_d] = dem_by_day.get(iso_d, 0.0) + abs_q
@@ -241,6 +244,8 @@ class SAPExportParser:
                         "MATNR": matnr, "MAKTX": maktx, "REQ_DATE": iso_d,
                         "ELEM_TYPE": el_type, "REF_DOC": ref_doc, "QTY": abs_q
                     })
+                elif iso_d and el_type != "Best." and qty_val > 0:
+                    m_obj_curr.inbound_avis.append((iso_d, round(qty_val, 3), el_type))
 
         if matnr and dem_by_day and not plant.get_or_create_material(matnr, maktx, mtart).daily_demand_series:
             m_obj = plant.get_or_create_material(matnr, maktx, mtart)
@@ -430,3 +435,132 @@ class SAPExportParser:
                 if auftr:
                     mat_obj.order_refs.add(auftr.lstrip("0"))
         return mode, pd.DataFrame(rows)
+    def parse_marc_into(self, raw_bytes: bytes, plant: PlantInfrastructure) -> pd.DataFrame:
+        """Parses tabular/delimited MARC, MM60, or ME1M disposition & procurement exports."""
+        txt = self.decode_bytes(raw_bytes)
+        delim = self.detect_delimiter(txt)
+        raw_lines = [l for l in txt.splitlines() if l.strip()]
+        if not raw_lines:
+            return pd.DataFrame()
+
+        header_idx = 0
+        header_cols: List[str] = []
+        known_keys = {
+            "MATNR", "MATERIAL", "WERKS", "WERK", "MTART", "MATART",
+            "BESKZ", "DISMM", "DISLS", "PLIFZ", "WEBAZ", "DZEIT",
+            "BSTMI", "BSTFE", "MABST", "BSTRF", "EISBE", "SHZET", "TRANSPORT", "TRZ",
+        }
+        for i, line in enumerate(raw_lines[:15]):
+            parts = [c.strip().upper() for c in line.split(delim)]
+            if len(set(parts).intersection(known_keys)) >= 2:
+                header_idx = i
+                header_cols = parts
+                break
+
+        if not header_cols:
+            return pd.DataFrame()
+
+        def _col_idx(*aliases: str) -> Optional[int]:
+            for al in aliases:
+                if al.upper() in header_cols:
+                    return header_cols.index(al.upper())
+            return None
+
+        idx_mat = _col_idx("MATNR", "MATERIAL")
+        idx_wrk = _col_idx("WERKS", "WERK")
+        idx_mtart = _col_idx("MTART", "MATART")
+        idx_beskz = _col_idx("BESKZ")
+        idx_dismm = _col_idx("DISMM")
+        idx_disls = _col_idx("DISLS")
+        idx_plifz = _col_idx("PLIFZ")
+        idx_webaz = _col_idx("WEBAZ")
+        idx_dzeit = _col_idx("DZEIT")
+        idx_tr = _col_idx("TRANSPORT", "TRZ")
+        idx_bstmi = _col_idx("BSTMI")
+        idx_bstfe = _col_idx("BSTFE")
+        idx_mabst = _col_idx("MABST")
+        idx_bstrf = _col_idx("BSTRF")
+        idx_eisbe = _col_idx("EISBE")
+        idx_shzet = _col_idx("SHZET")
+
+        def _opt_float(cols: List[str], idx: Optional[int]) -> Optional[float]:
+            if idx is None or idx >= len(cols):
+                return None
+            raw_v = cols[idx].strip()
+            if not raw_v or raw_v in ("-", "0", "0,000", "0.000"):
+                return None
+            try:
+                return round(self.parse_de_float(raw_v), 3)
+            except ValueError:
+                return None
+
+        parsed_rows = []
+        for line in raw_lines[header_idx + 1:]:
+            cols = self.split_cols(line, delim)
+            if idx_mat is None or idx_mat >= len(cols) or not cols[idx_mat]:
+                continue
+            matnr = cols[idx_mat].strip()
+            werk = cols[idx_wrk].strip() if (idx_wrk is not None and idx_wrk < len(cols)) else ""
+            mtart = cols[idx_mtart].strip() if (idx_mtart is not None and idx_mtart < len(cols) and cols[idx_mtart].strip()) else ""
+            if werk:
+                plant.werks.add(werk)
+
+            m_obj = plant.get_or_create_material(matnr, mtart=mtart)
+            if idx_beskz is not None and idx_beskz < len(cols) and cols[idx_beskz].strip():
+                m_obj.procurement_type = cols[idx_beskz].strip().upper()
+            if idx_dismm is not None and idx_dismm < len(cols) and cols[idx_dismm].strip():
+                m_obj.mrp_type = cols[idx_dismm].strip().upper()
+            if idx_disls is not None and idx_disls < len(cols) and cols[idx_disls].strip():
+                m_obj.lot_size_type = cols[idx_disls].strip().upper()
+
+            plifz = _opt_float(cols, idx_plifz)
+            webaz = _opt_float(cols, idx_webaz)
+            dzeit = _opt_float(cols, idx_dzeit)
+            tr_d = _opt_float(cols, idx_tr)
+            bstmi = _opt_float(cols, idx_bstmi)
+            bstfe = _opt_float(cols, idx_bstfe)
+            mabst = _opt_float(cols, idx_mabst)
+            bstrf = _opt_float(cols, idx_bstrf)
+            eisbe = _opt_float(cols, idx_eisbe)
+            shzet = _opt_float(cols, idx_shzet)
+
+            if plifz is not None:
+                m_obj.planned_delivery_days = plifz
+            if webaz is not None:
+                m_obj.gr_processing_days = webaz
+            if dzeit is not None:
+                m_obj.inhouse_prod_days = dzeit
+            if tr_d is not None:
+                m_obj.transport_days = tr_d
+            if bstmi is not None:
+                m_obj.min_lot_size = bstmi
+            if bstfe is not None:
+                m_obj.fixed_lot_size = bstfe
+            if mabst is not None:
+                m_obj.max_stock_qty = mabst
+            if bstrf is not None:
+                m_obj.rounding_value = bstrf
+            if eisbe is not None:
+                m_obj.static_safety_stock = eisbe
+            if shzet is not None:
+                m_obj.safety_time_days = shzet
+
+            parsed_rows.append({
+                "MATNR": matnr,
+                "WERK": werk,
+                "BESKZ": m_obj.procurement_type,
+                "DISMM": m_obj.mrp_type,
+                "DISLS": m_obj.lot_size_type,
+                "PLIFZ": m_obj.planned_delivery_days,
+                "WEBAZ": m_obj.gr_processing_days,
+                "DZEIT": m_obj.inhouse_prod_days,
+                "TRANSPORT_D": m_obj.transport_days,
+                "BSTMI": m_obj.min_lot_size,
+                "BSTFE": m_obj.fixed_lot_size,
+                "MABST": m_obj.max_stock_qty,
+                "BSTRF": m_obj.rounding_value,
+                "EISBE": m_obj.static_safety_stock,
+                "SHZET": m_obj.safety_time_days,
+            })
+
+        return pd.DataFrame(parsed_rows)

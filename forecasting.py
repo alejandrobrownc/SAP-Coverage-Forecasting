@@ -365,3 +365,80 @@ def build_forecast_dataframe(
     if not df_out.empty:
         df_out = df_out.sort_values(["STOCK_VS_ROP_QTY" if "STOCK_VS_ROP_QTY" in df_out.columns else "stock_vs_rop_qty", "matnr"])
     return df_out
+
+def apply_lot_size_and_residual_rule(
+    net_demand_qty: float,
+    target_safety_stock: float,
+    lot_size_type: str = "EX",
+    rounding_value: Optional[float] = None,
+    min_lot_size: Optional[float] = None,
+    fixed_lot_size: Optional[float] = None,
+    max_stock_qty: Optional[float] = None,
+    current_position_qty: Optional[float] = None,
+    residual_relax_threshold_ratio: float = 0.15,
+    z_score: float = 1.645,
+) -> dict:
+    """
+    Applies SAP-like lot-sizing (EX, FX, HB), rounding values (BSTRF, e.g. coils),
+    and the economic coil-residual trade-off: if rounding up by one full coil only
+    covers a small safety-stock residual (<= threshold * rounding_value), avoid buying
+    the extra coil and report the realized safety stock & effective service level.
+    """
+    net_q = max(0.0, float(net_demand_qty))
+    ss_req = max(0.0, float(target_safety_stock))
+    ls_type = (lot_size_type or "EX").upper()
+    round_unit = float(rounding_value) if (rounding_value and rounding_value > 0) else 0.0
+    min_lot = float(min_lot_size) if (min_lot_size and min_lot_size > 0) else 0.0
+    fix_lot = float(fixed_lot_size) if (fixed_lot_size and fixed_lot_size > 0) else 0.0
+    max_stk = float(max_stock_qty) if (max_stock_qty and max_stock_qty > 0) else 0.0
+
+    # Base requirement before safety stock vs. including safety stock
+    base_raw = net_q
+    full_raw = net_q + ss_req
+    if ls_type == "HB" and max_stk > 0 and current_position_qty is not None:
+        base_raw = max(0.0, max_stk - float(current_position_qty))
+        full_raw = max(base_raw, max_stk - max(0.0, float(current_position_qty) - ss_req))
+
+    def _quantize(qty: float) -> float:
+        if qty <= 0:
+            return 0.0
+        q = max(qty, min_lot)
+        if ls_type == "FX" and fix_lot > 0:
+            return round(math.ceil(q / fix_lot) * fix_lot, 2)
+        if round_unit > 0:
+            return round(math.ceil(q / round_unit) * round_unit, 2)
+        return round(q, 2)
+
+    q_base = _quantize(base_raw)
+    q_full = _quantize(full_raw)
+
+    coil_saved = False
+    ss_shortfall = 0.0
+    realized_ss = ss_req
+    effective_sl_pct = round(min(99.9, max(50.0, (0.5 + 0.5 * math.erf(z_score / math.sqrt(2.0))) * 100.0)), 1)
+
+    if round_unit > 0 and q_full > q_base and ss_req > 0:
+        # Check if an extra rounding increment (e.g. an entire coil) was added solely for safety stock
+        extra_added_for_ss = max(0.0, q_full - q_base)
+        shortfall_if_skip_extra = max(0.0, (net_q + ss_req) - q_base)
+        if extra_added_for_ss >= 0.8 * round_unit and shortfall_if_skip_extra <= (residual_relax_threshold_ratio * round_unit):
+            coil_saved = True
+            q_order = q_base
+            realized_ss = round(max(0.0, q_base - net_q), 2)
+            ss_shortfall = round(max(0.0, ss_req - realized_ss), 2)
+            if ss_req > 0:
+                eff_z = z_score * (realized_ss / ss_req)
+                effective_sl_pct = round(min(99.9, max(50.0, (0.5 + 0.5 * math.erf(eff_z / math.sqrt(2.0))) * 100.0)), 1)
+        else:
+            q_order = q_full
+    else:
+        q_order = q_full
+
+    return {
+        "order_qty_recommended": q_order,
+        "order_qty_without_coil_relax": q_full,
+        "coil_saved": coil_saved,
+        "realized_safety_stock": realized_ss,
+        "ss_shortfall_qty": ss_shortfall,
+        "effective_service_level_pct": effective_sl_pct,
+    }
